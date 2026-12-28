@@ -25,7 +25,10 @@ scales with signal strength between 0.7x and 1.6x equity; with no
 qualifying trend the bot sits flat rather than paying spread and
 funding to guess. Hyperliquid mark prices size the orders, and an
 asset whose hourly funding runs hard against the intended side is
-trimmed or skipped.
+trimmed or skipped. Data guards: candles whose newest completed hour
+is over three hours old produce no signal (the position is held, not
+flattened on an outage), and a Hyperliquid mark more than 3% away
+from the Kraken close is treated as a bad tick for sizing.
 
 Rails, per UTC split (the scoring unit): profit-lock at +1.1% for the
 day, a trailing lock (peak +0.7% arms a +0.3% floor), and a hard stop
@@ -167,7 +170,13 @@ _candle_cache = {}
 
 
 def kraken_closes(coin):
-    """Hourly closes (completed candles only), cached for 15 minutes."""
+    """Hourly closes (completed candles only), cached for 15 minutes.
+
+    Returns None when no fresh series is available: the newest
+    completed candle must be under three hours old, otherwise the
+    trend score would be computed on stale prices and the caller
+    holds the existing position instead of trading on old data.
+    """
     cached = _candle_cache.get(coin)
     if cached and time.time() - cached[0] < 900:
         return cached[1]
@@ -180,13 +189,21 @@ def kraken_closes(coin):
             series = next((v for v in result.values()
                            if isinstance(v, list)), None)
             if series and len(series) > 130:
-                # Last row is the still-forming hour; drop it.
+                # Last row is the still-forming hour; drop it. The
+                # newest completed candle starts at series[-2][0].
+                last_candle_age = time.time() - float(series[-2][0])
+                if last_candle_age > 3 * 3600:
+                    log(f"kraken {pair} stale: newest completed candle "
+                        f"{last_candle_age / 3600:.1f}h old; no signal")
+                    return None
                 closes = [float(row[4]) for row in series[:-1]]
                 _candle_cache[coin] = (time.time(), closes)
                 return closes
         log(f"kraken {pair} attempt {attempt + 1}: status={status}")
         time.sleep(1.0 + attempt)
-    return cached[1] if cached else None
+    if cached and time.time() - cached[0] < 3600:
+        return cached[1]
+    return None
 
 
 def trend_score(closes):
@@ -383,7 +400,17 @@ def cycle(state):
             scores[coin], vols[coin] = trend_score(closes)
             prices[coin] = closes[-1]
         if coin in context:
-            prices[coin] = context[coin][0]
+            mark = context[coin][0]
+            reference = prices.get(coin)
+            if reference and abs(mark / reference - 1.0) > 0.03:
+                # A mark more than 3% away from the Kraken close is
+                # treated as a bad tick: size orders off the Kraken
+                # close instead of chasing the outlier.
+                log(f"price guard {coin}: HL mark {mark} deviates "
+                    f"{mark / reference - 1.0:+.2%} from Kraken "
+                    f"{reference}; sizing off Kraken")
+            else:
+                prices[coin] = mark
 
     held = set(state.get("held", []))
     # If the book is still nearly empty deep into the race, the fills
@@ -403,8 +430,22 @@ def cycle(state):
             selected.append(coin)
     state["held"] = selected
 
+    current = {}
+    for coin, item in positions.items():
+        qty = float(item.get("qty", 0))
+        mark = float(item.get("mark_price", 0) or prices.get(coin, 0))
+        current[coin] = qty * mark
+
     flattening = bool(state.get("halted")) or now >= FLATTEN_FROM
     targets = {coin: 0.0 for coin in UNIVERSE}
+    if not flattening:
+        # No fresh signal for an asset (stale/missing candles) means
+        # hold what we have rather than flattening on a data outage;
+        # rails and pair stops above still override via flattening
+        # and cooldowns.
+        for coin in UNIVERSE:
+            if coin not in scores and coin not in cooldowns:
+                targets[coin] = current.get(coin, 0.0)
     if selected and not flattening:
         strength = sum(abs(scores[c]) for c in selected) / len(selected)
         gross = max(0.7, min(gross_cap(now, equity, state),
@@ -434,19 +475,18 @@ def cycle(state):
         placed = sum(abs(v) for v in targets.values()) / equity
         log(f"gross target {placed:.2f}x (intent {gross:.2f}x)")
 
-    current = {}
-    for coin, item in positions.items():
-        qty = float(item.get("qty", 0))
-        mark = float(item.get("mark_price", 0) or prices.get(coin, 0))
-        current[coin] = qty * mark
-
     score_text = " ".join(f"{c}:{scores.get(c, 0):+.2f}"
                           for c in UNIVERSE)
     target_text = " ".join(f"{c}:{targets[c] / equity:+.2f}x"
                            for c in UNIVERSE if targets[c])
+    funding_text = " ".join(
+        f"{c}:{context[c][1]:+.5%}" for c in selected if c in context)
+    current_gross = sum(abs(v) for v in current.values()) / equity
     log(f"equity={equity:.2f} day={day_return:+.3%} "
-        f"positions={len(positions)} halted={bool(state.get('halted'))} "
-        f"scores[{score_text}] targets[{target_text or 'flat'}]")
+        f"positions={len(positions)} gross_now={current_gross:.2f}x "
+        f"halted={bool(state.get('halted'))} "
+        f"scores[{score_text}] targets[{target_text or 'flat'}] "
+        f"funding/hr[{funding_text or 'n/a'}]")
 
     if now >= RACE_END:
         log("race over; no orders")
